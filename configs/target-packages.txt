@@ -1,0 +1,40 @@
+# Additional packages installed onto the target Chromebook 513 (LAZOR) system
+# on top of Omarchy's full aarch64 package set (omarchy-base.packages +
+# omarchy-aarch64.packages + core/pipewire image packages).
+
+# Kernel & Depthcharge boot toolchain
+linux-lazor
+vboot-utils
+uboot-tools
+dtc
+lz4
+xz
+cryptsetup
+btrfs-progs
+snapper
+gptfdisk
+
+# Qualcomm SC7180 / Adreno 618 / WCN3990 firmware, GPU & audio stack
+linux-firmware-qcom
+linux-firmware-atheros
+linux-firmware-whence
+vulkan-freedreno
+mesa
+alsa-ucm-conf
+qrtr-git
+rmtfs-git
+pipewire
+pipewire-alsa
+pipewire-jack
+pipewire-pulse
+gst-plugin-pipewire
+libpulse
+wireplumber
+
+# Omarchy core & runtime
+omarchy
+omarchy-settings
+archlinuxarm-keyring
+omarchy-keyring
+omarchy-lazor-boot
+omarchy-lazor-support

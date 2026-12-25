@@ -1,0 +1,6 @@
+build/
+*.img
+*.img.sha256
+*.kpart
+*.itb
+*.pkg.tar.zst

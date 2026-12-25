@@ -1,0 +1,13 @@
+[Trigger]
+Type = Path
+Operation = Install
+Operation = Upgrade
+Target = boot/dtbs/linux-lazor/qcom/sc7180-trogdor-lazor*.dtb
+Target = boot/dtbs/linux-omarchy/qcom/sc7180-trogdor-lazor*.dtb
+Target = usr/bin/omarchy-lazor-boot
+
+[Action]
+Description = Updating Depthcharge A/B boot image for Chromebook 513 (LAZOR)...
+When = PostTransaction
+Exec = /usr/bin/omarchy-lazor-boot update --hook
+Depends = omarchy-lazor-boot

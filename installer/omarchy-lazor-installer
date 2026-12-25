@@ -1,0 +1,722 @@
+#!/usr/bin/env bash
+# Interactive TUI Omarchy installer for Acer Chromebook Spin 513 (LAZOR / SC7180).
+# Boots from the Depthcharge live USB/SD image and installs Full Omarchy
+# (stable aarch64 channel) onto internal eMMC (or another drive) with:
+#   - Automatic ChromeOS vendor firmware extraction (before wiping disk)
+#   - Depthcharge GPT A/B kernel slots (KERN-A 128M, KERN-B 128M)
+#   - Standard Omarchy LUKS2 + Btrfs (@, @home, @pkg, @log, @snapshots, @omarchy-boot)
+#   - Official Omarchy system & user finalization + greetd autologin behind LUKS2
+#   - Signed Depthcharge FIT boot images with automatic A/B rollback protection
+
+set -euo pipefail
+
+readonly INSTALLER_LIB_DIR="${OMARCHY_LAZOR_LIB_DIR:-/usr/lib/omarchy-lazor-installer}"
+readonly PACMAN_CONF="${OMARCHY_LAZOR_PACMAN_CONF:-/etc/omarchy-lazor/pacman-aarch64-stable.conf}"
+readonly TARGET_EXTRA_PKGS="${OMARCHY_LAZOR_TARGET_PKGS:-/etc/omarchy-lazor/target-packages.txt}"
+readonly LOCAL_REPO_DIR="${OMARCHY_LAZOR_LOCAL_REPO:-/var/cache/omarchy-lazor/repo}"
+readonly LOG_FILE="/var/log/omarchy-lazor-install.log"
+readonly TARGET_MNT="/mnt"
+readonly BTRFS_OPTS="rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2"
+readonly KERN_SLOT_MIB=128
+
+# shellcheck source=scripts/lib/common.sh
+source "$INSTALLER_LIB_DIR/common.sh"
+# shellcheck source=scripts/lib/depthcharge.sh
+source "$INSTALLER_LIB_DIR/depthcharge.sh"
+
+# Log helper that appends clean messages to LOG_FILE without hijacking /dev/tty
+# (piping stdout through tee breaks interactive TUI prompts on Linux VT).
+log_line() {
+  mkdir -p "$(dirname "$LOG_FILE")" 2>/dev/null || true
+  printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >>"$LOG_FILE" 2>/dev/null || true
+}
+
+banner() {
+  clear 2>/dev/null || true
+  cat <<'EOF'
+   ____                             __          
+  / __ \____ ___  ____ ___________ / /_  __  __ 
+ / / / / __ `__ \/ __ `/ ___/ ___// __ \/ / / / 
+/ /_/ / / / / / / /_/ / /  / /__ / / / / /_/ /  
+\____/_/ /_/ /_/\__,_/_/   \___//_/ /_/\__, /   
+                                      /____/    
+  Acer Chromebook Spin 513 (LAZOR / SC7180) Depthcharge Installer
+  Full Omarchy (stable aarch64) · LUKS2 + Btrfs · A/B Depthcharge FIT
+EOF
+  printf '\n'
+}
+
+# Use rock-solid ANSI prompts on Linux console (TERM=linux) to avoid gum v2 /
+# bubbletea v2 slice-index panics and OSC query timeouts on tty1.
+use_gum() {
+  [[ ${TERM:-linux} != "linux" && ${OMARCHY_LAZOR_USE_GUM:-0} == "1" ]] && command -v gum >/dev/null 2>&1
+}
+
+ui_header() {
+  log_line "=== $1 ==="
+  printf '\n%b========================================================================%b\n' "$C_GREEN" "$C_RESET" >&2
+  printf '%b  %s%b\n' "$C_BOLD" "$1" "$C_RESET" >&2
+  printf '%b========================================================================%b\n\n' "$C_GREEN" "$C_RESET" >&2
+}
+
+ui_confirm() {
+  local prompt=$1 ans=""
+  if use_gum; then
+    gum confirm "$prompt"
+    return $?
+  fi
+  while true; do
+    read -r -p "$prompt [y/N]: " ans </dev/tty
+    case "$ans" in
+      [Yy]|[Yy][Ee][Ss]) return 0 ;;
+      ""|[Nn]|[Nn][Oo])  return 1 ;;
+      *) printf 'Please answer y or n.\n' >&2 ;;
+    esac
+  done
+}
+
+ui_input() {
+  local prompt=$1 default=${2:-} placeholder=${3:-} ans=""
+  if use_gum; then
+    gum input --prompt "$prompt " --value "$default" --placeholder "$placeholder"
+    return $?
+  fi
+  if [[ -n $default ]]; then
+    read -r -p "$prompt [$default]: " ans </dev/tty
+    printf '%s\n' "${ans:-$default}"
+  elif [[ -n $placeholder ]]; then
+    read -r -p "$prompt (e.g. $placeholder): " ans </dev/tty
+    printf '%s\n' "$ans"
+  else
+    read -r -p "$prompt " ans </dev/tty
+    printf '%s\n' "$ans"
+  fi
+}
+
+ui_password() {
+  local prompt=$1 ans=""
+  if use_gum; then
+    gum input --password --prompt "$prompt "
+    return $?
+  fi
+  read -r -s -p "$prompt " ans </dev/tty
+  printf '\n' >&2
+  printf '%s\n' "$ans"
+}
+
+ui_choose() {
+  local header=$1
+  shift
+  local items=("$@")
+  (( ${#items[@]} > 0 )) || die "ui_choose called with empty list"
+  if use_gum; then
+    gum choose --height 15 --header "$header" "${items[@]}"
+    return $?
+  fi
+  printf '\n%b%s%b\n' "$C_CYAN" "$header" "$C_RESET" >&2
+  local i
+  for ((i = 0; i < ${#items[@]}; i++)); do
+    printf '  %2d) %s\n' "$((i + 1))" "${items[i]}" >&2
+  done
+  printf '\n' >&2
+  local choice=""
+  while true; do
+    read -r -p "Enter number [1-${#items[@]}]: " choice </dev/tty
+    if [[ $choice =~ ^[0-9]+$ ]] && (( choice >= 1 && choice <= ${#items[@]} )); then
+      printf '%s\n' "${items[choice - 1]}"
+      return 0
+    fi
+    printf 'Invalid selection. Enter a number between 1 and %d.\n' "${#items[@]}" >&2
+  done
+}
+
+# Filter Omarchy's package list for aarch64 + Depthcharge (mirrors
+# omarchy-iso/builder/aarch64-package-filter.sh and drops UEFI-only boot pkgs).
+filter_lazor_packages() {
+  local pkg
+  while IFS= read -r pkg || [[ -n $pkg ]]; do
+    pkg=$(printf '%s' "$pkg" | sed -E 's/#.*//; s/^[[:space:]]+//; s/[[:space:]]+$//')
+    [[ -n $pkg ]] || continue
+    case "$pkg" in
+      linux|linux-omarchy|linux-t2|linux-lazor)
+        printf 'linux-lazor\n' ;;
+      linux-headers|linux-omarchy-headers|linux-t2-headers)
+        continue ;;
+      nvim)
+        printf 'neovim\n' ;;
+      vi)
+        printf 'ex-vi-compat\n' ;;
+      # Drop UEFI-only / Secure-Boot-only / x86-only packages
+      omarchy-boot-secure|omarchy-boot-systemd|limine|limine-mkinitcpio-hook|efibootmgr|systemd-ukify|systemd-stub-omarchy|\
+      obs-studio|yay-debug|amd-ucode|intel-ucode|syslinux|broadcom-wl|broadcom-wl-dkms|memtest86+|memtest86+-efi|edk2-shell|\
+      apple-bcm-firmware|apple-bcm-firmware-fetcher|apple-t2-audio-config|t2fanrd|tiny-dfr|macbook12-spi-driver-dkms|facetimehd-dkms|facetimehd-firmware-fetcher|\
+      asusctl|linux-omarchy-openrazer|openrazer-driver|dell-xps13-sidecar-amps|linux-firmware-cirrus-dx13260|intel-ipu7-camera|intel-ipu7-drivers-dkms|linux-omarchy-ipu7|intel-lpmd|intel-media-driver|libva-intel-driver|vpl-gpu-rt|thermald|\
+      linux-ptl|linux-ptl-headers|tuxedo-drivers-nocompatcheck-dkms|yt6801-dkms|\
+      amdsmi|rocminfo|rocm-smi-lib|linux-omarchy-nvidia-580xx|nvidia-580xx-dkms|nvidia-580xx-utils|nvidia-dkms|lib32-*|vulkan-intel|vulkan-radeon|vulkan-asahi|\
+      linux-omarchy-nvidia-open|microsoft-surface-*)
+        continue ;;
+      *)
+        printf '%s\n' "$pkg" ;;
+    esac
+  done | awk '!seen[$0]++'
+}
+
+preflight_checks() {
+  require_root
+  require_cmds cgpt cryptsetup mkfs.btrfs btrfs pacstrap arch-chroot genfstab vbutil_kernel mkimage dtc lz4 lsblk blkid findmnt
+
+  ui_header "1. Hardware & Environment Preflight"
+  local compat=""
+  if [[ -r /proc/device-tree/compatible ]]; then
+    compat=$(tr '\0' ' ' </proc/device-tree/compatible 2>/dev/null || true)
+  fi
+  if [[ $compat == *"google,lazor"* && $compat == *"qcom,sc7180"* ]]; then
+    log_ok "Detected Acer Chromebook Spin 513 (LAZOR / SC7180): $compat"
+  else
+    log_warn "Device-tree compatible does not look like LAZOR: '${compat:-<none>}'"
+    ui_confirm "Continue anyway (e.g. testing on another Trogdor device)?" || exit 1
+  fi
+
+  # Ensure Qualcomm rmtfs + Wi-Fi (ath10k_snoc / WCN3990) and NetworkManager are active.
+  rfkill unblock all 2>/dev/null || true
+  systemctl start rmtfs.service NetworkManager.service 2>/dev/null || true
+
+  # Wait briefly for WCN3990 Wi-Fi interface; if not up yet, reload ath10k_snoc
+  # now that rmtfs is serving /usr/lib/firmware/rmtfs.
+  local tries=0
+  while (( tries < 8 )); do
+    if nmcli -t -f DEVICE,TYPE dev 2>/dev/null | grep -q ':wifi$'; then
+      break
+    fi
+    sleep 1
+    tries=$((tries + 1))
+  done
+  if ! nmcli -t -f DEVICE,TYPE dev 2>/dev/null | grep -q ':wifi$'; then
+    log_info "Probing Qualcomm WCN3990 Wi-Fi (ath10k_snoc)..."
+    modprobe -r ath10k_snoc 2>/dev/null || true
+    sleep 1
+    modprobe ath10k_snoc 2>/dev/null || true
+    sleep 3
+  fi
+}
+
+ensure_network() {
+  ui_header "2. Network Setup"
+  if curl -fsS --max-time 6 https://pkgs.omarchy.org/stable/aarch64/omarchy.db >/dev/null 2>&1; then
+    log_ok "Online and able to reach pkgs.omarchy.org"
+    return 0
+  fi
+
+  log_info "No active internet connection detected. Scanning Wi-Fi networks..."
+  rfkill unblock all 2>/dev/null || true
+  nmcli radio wifi on 2>/dev/null || true
+  sleep 2
+
+  while true; do
+    local ssids=()
+    while IFS= read -r s; do
+      [[ -n $s ]] && ssids+=("$s")
+    done < <(nmcli -t -f SIGNAL,SSID dev wifi list --rescan yes 2>/dev/null \
+      | sort -t: -k1 -nr \
+      | cut -d: -f2- \
+      | awk 'NF && !seen[$0]++' \
+      | head -n 15)
+
+    if (( ${#ssids[@]} == 0 )); then
+      log_warn "No Wi-Fi networks found yet (check Wi-Fi/USB Ethernet, or inspect dmesg)."
+      local action
+      action=$(ui_choose "Network action:" \
+        "Rescan Wi-Fi" \
+        "Reload Wi-Fi driver (rmtfs + ath10k_snoc)" \
+        "Open shell (check dmesg / nmcli / USB tether)" \
+        "Retry online check" \
+        "Abort installer")
+      case "$action" in
+        "Rescan Wi-Fi") continue ;;
+        "Reload Wi-Fi driver"*)
+          systemctl restart rmtfs.service 2>/dev/null || true
+          modprobe -r ath10k_snoc 2>/dev/null || true
+          sleep 1
+          modprobe ath10k_snoc 2>/dev/null || true
+          sleep 3
+          continue ;;
+        "Open shell"*)
+          printf '\nType "exit" to return to Network Setup.\n\n'
+          OMARCHY_LIVE_SHELL=1 bash --noprofile || true
+          continue ;;
+        "Retry online check")
+          if curl -fsS --max-time 8 https://pkgs.omarchy.org/stable/aarch64/omarchy.db >/dev/null 2>&1; then
+            log_ok "Online and able to reach pkgs.omarchy.org"
+            return 0
+          fi
+          continue ;;
+        *)
+          die "Internet connection is required to install Full Omarchy packages" ;;
+      esac
+    fi
+
+    local chosen_ssid wifi_pass
+    chosen_ssid=$(ui_choose "Select Wi-Fi network:" "${ssids[@]}" "[Rescan]" "[Enter SSID manually]")
+    if [[ $chosen_ssid == "[Rescan]" ]]; then
+      continue
+    elif [[ $chosen_ssid == "[Enter SSID manually]" ]]; then
+      chosen_ssid=$(ui_input "Wi-Fi SSID:" "")
+    fi
+
+    wifi_pass=$(ui_password "Wi-Fi passphrase for '$chosen_ssid' (leave blank if open):")
+    if [[ -n $wifi_pass ]]; then
+      nmcli dev wifi connect "$chosen_ssid" password "$wifi_pass" || true
+    else
+      nmcli dev wifi connect "$chosen_ssid" || true
+    fi
+
+    sleep 3
+    if curl -fsS --max-time 8 https://pkgs.omarchy.org/stable/aarch64/omarchy.db >/dev/null 2>&1; then
+      log_ok "Connected to '$chosen_ssid' and verified pkgs.omarchy.org"
+      return 0
+    fi
+    log_warn "Still unable to reach pkgs.omarchy.org. Please retry."
+  done
+}
+
+detect_live_disk() {
+  local src dev parent depth=0
+  src=$(findmnt -n -o SOURCE --nofsroot / 2>/dev/null || true)
+  [[ -n $src ]] || return 0
+  dev=$(readlink -f "$src" 2>/dev/null || printf '%s' "$src")
+  while (( depth < 6 )); do
+    if [[ $(lsblk -no TYPE "$dev" 2>/dev/null | head -n1) == "disk" ]]; then
+      printf '%s\n' "$dev"
+      return 0
+    fi
+    parent=$(lsblk -no PKNAME "$dev" 2>/dev/null | head -n1 || true)
+    [[ -n $parent ]] || break
+    dev="/dev/$parent"
+    depth=$((depth + 1))
+  done
+}
+
+collect_configuration() {
+  ui_header "3. Target Disk & System Configuration"
+
+  local live_disk
+  live_disk=$(detect_live_disk)
+  local disk_choices=()
+  while IFS= read -r line; do
+    local name size model tran path
+    read -r name size tran model <<<"$line"
+    path="/dev/$name"
+    [[ $path == "$live_disk" ]] && continue
+    [[ $name == mmcblk*boot* || $name == mmcblk*rpmb* || $name == loop* || $name == zram* ]] && continue
+    disk_choices+=("$path  ($size, ${tran:-internal}, ${model:-Storage})")
+  done < <(lsblk -dn -o NAME,SIZE,TRAN,MODEL -e 7,11,252)
+
+  (( ${#disk_choices[@]} > 0 )) || die "No installable target disks found (live disk is ${live_disk:-unknown})"
+
+  local chosen_line
+  chosen_line=$(ui_choose "Select target disk to ERASE and install Omarchy onto:" "${disk_choices[@]}")
+  TARGET_DISK=$(awk '{print $1}' <<<"$chosen_line")
+  [[ -b $TARGET_DISK ]] || die "Selected disk is not a block device: $TARGET_DISK"
+
+  FULL_NAME=$(ui_input "Full name:" "" "Jane Doe")
+  while true; do
+    USERNAME=$(ui_input "Username (lowercase):" "" "will")
+    if [[ $USERNAME =~ ^[a-z_][a-z0-9_-]{0,31}$ && $USERNAME != "root" ]]; then
+      break
+    fi
+    log_warn "Invalid username '$USERNAME'. Use lowercase letters, digits, _ or -."
+  done
+
+  while true; do
+    local p1 p2
+    p1=$(ui_password "Login password for $USERNAME:")
+    [[ -n $p1 ]] || { log_warn "Password cannot be empty."; continue; }
+    p2=$(ui_password "Confirm login password:")
+    if [[ $p1 == "$p2" ]]; then
+      USER_PASSWORD=$p1
+      break
+    fi
+    log_warn "Passwords did not match. Try again."
+  done
+
+  if ui_confirm "Use the same passphrase for LUKS2 full-disk encryption (standard Omarchy setup)?"; then
+    LUKS_PASSPHRASE=$USER_PASSWORD
+  else
+    while true; do
+      local l1 l2
+      l1=$(ui_password "LUKS2 disk encryption passphrase:")
+      [[ -n $l1 ]] || { log_warn "LUKS2 passphrase cannot be empty."; continue; }
+      l2=$(ui_password "Confirm LUKS2 passphrase:")
+      if [[ $l1 == "$l2" ]]; then
+        LUKS_PASSPHRASE=$l1
+        break
+      fi
+      log_warn "Passphrases did not match. Try again."
+    done
+  fi
+
+  HOSTNAME=$(ui_input "Hostname:" "omarchy-lazor" "omarchy-lazor")
+  TIMEZONE=$(ui_input "Timezone (e.g. America/Chicago, UTC):" "America/Chicago" "America/Chicago")
+  KEYMAP=$(ui_input "Console keyboard layout:" "us" "us")
+
+  ui_header "4. Confirm Installation Plan"
+  cat <<EOF
+  Target disk:    $TARGET_DISK  (ALL DATA WILL BE ERASED)
+  Partition map:  GPT Depthcharge
+                    1: KERN-A        ${KERN_SLOT_MIB} MiB  (ChromeOS Kernel A)
+                    2: KERN-B        ${KERN_SLOT_MIB} MiB  (ChromeOS Kernel B)
+                    3: OMARCHY-LUKS  Remaining space (LUKS2 -> Btrfs)
+  Subvolumes:     @, @home, @pkg, @log, @snapshots, @omarchy-boot
+  Omarchy profile:Full Omarchy (stable aarch64) + LAZOR hardware & A/B boot
+  User:           $USERNAME ($FULL_NAME)
+  Hostname:       $HOSTNAME
+  Timezone:       $TIMEZONE
+  Keymap:         $KEYMAP
+  Firmware:       Auto-extract ChromeOS SC7180 blobs from $TARGET_DISK before wiping
+EOF
+  printf '\n'
+  ui_confirm "Proceed and erase $TARGET_DISK?" || exit 0
+}
+
+extract_firmware_before_wipe() {
+  ui_header "5. Extracting ChromeOS Vendor Firmware"
+  STAGING_FW=$(mktemp -d /tmp/lazor-firmware.XXXXXX)
+  FW_BACKUP_DIR="/var/lib/omarchy-lazor-installer/firmware-backup"
+  mkdir -p "$FW_BACKUP_DIR"
+
+  # Only run ChromeOS extraction if ROOT-A or ROOT-B actually exists on TARGET_DISK;
+  # otherwise preserve and reuse any previously saved firmware backup on the live USB!
+  if blkid -t "PARTLABEL=ROOT-A" -o device "${TARGET_DISK}"* >/dev/null 2>&1 || \
+     blkid -t "PARTLABEL=ROOT-B" -o device "${TARGET_DISK}"* >/dev/null 2>&1; then
+    if command -v omarchy-lazor-firmware-extract >/dev/null 2>&1; then
+      omarchy-lazor-firmware-extract \
+        --source-disk "$TARGET_DISK" \
+        --dest "$STAGING_FW" \
+        --backup-dir "$FW_BACKUP_DIR" || log_warn "ChromeOS firmware extraction encountered warnings; continuing with bundled firmware."
+    fi
+  elif [[ -f "$FW_BACKUP_DIR/lazor-chromeos-firmware.tar.gz" ]]; then
+    log_ok "Reusing previously saved ChromeOS firmware backup from $FW_BACKUP_DIR/lazor-chromeos-firmware.tar.gz"
+    tar -xzf "$FW_BACKUP_DIR/lazor-chromeos-firmware.tar.gz" -C "$STAGING_FW"
+  else
+    log_info "No ChromeOS partition on $TARGET_DISK; using SC7180 firmware bundled in omarchy-lazor-support."
+  fi
+}
+
+partition_encrypt_and_mount() {
+  ui_header "6. Partitioning, LUKS2 Encryption & Btrfs Layout"
+
+  # Ensure nothing on the target disk is currently mounted or open.
+  local mnt
+  while IFS= read -r mnt; do
+    [[ -n $mnt ]] && umount -R "$mnt" 2>/dev/null || true
+  done < <(lsblk -nr -o MOUNTPOINT "$TARGET_DISK" | awk 'NF' | sort -r)
+  cryptsetup close root 2>/dev/null || true
+
+  wipefs -af "$TARGET_DISK" >/dev/null 2>&1 || true
+  create_depthcharge_gpt "$TARGET_DISK" "$KERN_SLOT_MIB" "OMARCHY-LUKS" 0
+
+  partprobe "$TARGET_DISK" 2>/dev/null || true
+  udevadm settle
+
+  PART_KERN_A=$(part_path "$TARGET_DISK" 1)
+  PART_KERN_B=$(part_path "$TARGET_DISK" 2)
+  PART_LUKS=$(part_path "$TARGET_DISK" 3)
+
+  log_info "Formatting $PART_LUKS with LUKS2 (aes-xts-plain64, 512-bit, argon2id)..."
+  printf '%s' "$LUKS_PASSPHRASE" | cryptsetup luksFormat \
+    --type luks2 \
+    --cipher aes-xts-plain64 \
+    --key-size 512 \
+    --hash sha256 \
+    --pbkdf argon2id \
+    --label omarchy-luks \
+    --batch-mode \
+    "$PART_LUKS" -
+
+  printf '%s' "$LUKS_PASSPHRASE" | cryptsetup open "$PART_LUKS" root -
+
+  log_info "Creating Btrfs filesystem and Omarchy subvolumes on /dev/mapper/root..."
+  mkfs.btrfs -f -L omarchy-root /dev/mapper/root >/dev/null
+
+  mkdir -p "$TARGET_MNT"
+  mount -o "$BTRFS_OPTS" /dev/mapper/root "$TARGET_MNT"
+
+  local sv
+  for sv in @ @home @pkg @log @snapshots @omarchy-boot; do
+    btrfs subvolume create "$TARGET_MNT/$sv" >/dev/null
+  done
+  umount "$TARGET_MNT"
+
+  mount -o "${BTRFS_OPTS},subvol=/@" /dev/mapper/root "$TARGET_MNT"
+  mkdir -p \
+    "$TARGET_MNT/home" \
+    "$TARGET_MNT/var/cache/pacman/pkg" \
+    "$TARGET_MNT/var/log" \
+    "$TARGET_MNT/.snapshots" \
+    "$TARGET_MNT/var/lib/omarchy/boot"
+
+  mount -o "${BTRFS_OPTS},subvol=/@home"         /dev/mapper/root "$TARGET_MNT/home"
+  mount -o "${BTRFS_OPTS},subvol=/@pkg"          /dev/mapper/root "$TARGET_MNT/var/cache/pacman/pkg"
+  mount -o "${BTRFS_OPTS},subvol=/@log"          /dev/mapper/root "$TARGET_MNT/var/log"
+  mount -o "${BTRFS_OPTS},subvol=/@snapshots"    /dev/mapper/root "$TARGET_MNT/.snapshots"
+  mount -o "${BTRFS_OPTS},subvol=/@omarchy-boot" /dev/mapper/root "$TARGET_MNT/var/lib/omarchy/boot"
+
+  log_ok "Mounted LUKS2 + Btrfs subvolumes at $TARGET_MNT"
+}
+
+install_omarchy_packages() {
+  ui_header "7. Installing Full Omarchy (stable aarch64)"
+
+  # Stage 1: Bootstrap core base + Omarchy runtime + LAZOR kernel/DTBs/boot pkgs
+  # so we can read the authoritative omarchy-base.packages and omarchy-aarch64.packages
+  # shipped by the installed omarchy release itself!
+  local stage1_pkgs=(
+    base
+    base-devel
+    sudo
+    git
+    networkmanager
+    linux-lazor
+    omarchy
+    omarchy-settings
+    omarchy-keyring
+    archlinuxarm-keyring
+    omarchy-lazor-boot
+    omarchy-lazor-support
+    maplemono-nf-cn-basic
+    noto-fonts
+    pipewire
+    pipewire-alsa
+    pipewire-jack
+    pipewire-pulse
+    wireplumber
+    btrfs-progs
+    cryptsetup
+    mkinitcpio
+    snapper
+    zram-generator
+    vboot-utils
+    uboot-tools
+    dtc
+    lz4
+  )
+
+  # Do NOT pass -K to pacstrap: -K creates an empty keyring without archlinuxarm
+  # or omarchy keys. Without -K, pacstrap copies the live USB's populated keyring
+  # (/etc/pacman.d/gnupg) directly into $TARGET_MNT.
+  # Retry up to 3 times on transient Wi-Fi stalls (pacman reuses cached pkgs in /mnt).
+  local attempt
+  log_info "Stage 1: Bootstrapping base system, linux-lazor, and Omarchy core..."
+  for attempt in 1 2 3; do
+    if pacstrap -C "$PACMAN_CONF" "$TARGET_MNT" --needed "${stage1_pkgs[@]}"; then
+      break
+    fi
+    (( attempt < 3 )) || die "Stage 1 pacstrap failed after 3 attempts"
+    log_warn "Stage 1 attempt $attempt failed (transient download error?); retrying in 5s..."
+    sleep 5
+  done
+
+  # Stage 2: Resolve Full Omarchy package set from the newly installed runtime
+  # + LAZOR hardware/media/firmware packages, filtered cleanly for aarch64.
+  local full_pkg_list
+  full_pkg_list=$(mktemp /tmp/omarchy-lazor-pkgs.XXXXXX)
+  {
+    [[ -f "$TARGET_MNT/usr/share/omarchy/install/omarchy-base.packages" ]] && \
+      cat "$TARGET_MNT/usr/share/omarchy/install/omarchy-base.packages"
+    [[ -f "$TARGET_MNT/usr/share/omarchy/install/omarchy-aarch64.packages" ]] && \
+      cat "$TARGET_MNT/usr/share/omarchy/install/omarchy-aarch64.packages"
+    [[ -f "$TARGET_EXTRA_PKGS" ]] && cat "$TARGET_EXTRA_PKGS"
+  } | filter_lazor_packages >"$full_pkg_list"
+
+  # Filter to packages actually resolvable in the freshly synced target database.
+  local available_pkgs=() pkg
+  local all_repo_pkgs
+  all_repo_pkgs=$(pacman --config "$PACMAN_CONF" -b "$TARGET_MNT/var/lib/pacman" -Slq 2>/dev/null | sort -u)
+  while IFS= read -r pkg; do
+    if grep -Fxq "$pkg" <<<"$all_repo_pkgs"; then
+      available_pkgs+=("$pkg")
+    else
+      log_warn "Skipping unavailable aarch64 package: $pkg"
+    fi
+  done <"$full_pkg_list"
+  rm -f "$full_pkg_list"
+
+  log_info "Stage 2: Installing ${#available_pkgs[@]} Full Omarchy + LAZOR packages..."
+  for attempt in 1 2 3; do
+    if pacstrap -C "$PACMAN_CONF" "$TARGET_MNT" --needed "${available_pkgs[@]}"; then
+      break
+    fi
+    (( attempt < 3 )) || die "Stage 2 pacstrap failed after 3 attempts"
+    log_warn "Stage 2 attempt $attempt failed (transient download error?); retrying in 5s..."
+    sleep 5
+  done
+}
+
+configure_target_system() {
+  ui_header "8. Configuring System, Firmware & Omarchy"
+
+  # Install extracted ChromeOS vendor firmware blobs into target rootfs.
+  if [[ -d ${STAGING_FW:-} ]]; then
+    mkdir -p "$TARGET_MNT/usr/lib/firmware"
+    cp -a --no-preserve=ownership "$STAGING_FW"/. "$TARGET_MNT/usr/lib/firmware/"
+    if [[ -f "$FW_BACKUP_DIR/lazor-chromeos-firmware.tar.gz" ]]; then
+      install -Dm600 "$FW_BACKUP_DIR/lazor-chromeos-firmware.tar.gz" \
+        "$TARGET_MNT/root/lazor-chromeos-firmware.tar.gz"
+    fi
+    log_ok "Installed extracted LAZOR vendor firmware + rmtfs backing files"
+    rm -rf -- "$STAGING_FW" 2>/dev/null || true
+  fi
+
+  # Copy local LAZOR pacman repo into target so local packages stay reproducible.
+  if [[ -d $LOCAL_REPO_DIR ]]; then
+    mkdir -p "$TARGET_MNT/var/cache/omarchy-lazor/repo"
+    cp -a "$LOCAL_REPO_DIR"/. "$TARGET_MNT/var/cache/omarchy-lazor/repo/"
+  fi
+
+  # Configure pacman.conf on the installed system (stable Omarchy aarch64 + local [lazor] repo).
+  install -Dm644 "$PACMAN_CONF" "$TARGET_MNT/etc/pacman.conf"
+
+  # Generate fstab matching Omarchy's standard Btrfs subvolume mounts.
+  local btrfs_uuid
+  btrfs_uuid=$(blkid -s UUID -o value /dev/mapper/root)
+  cat >"$TARGET_MNT/etc/fstab" <<EOF
+# Static information about the filesystems (Chromebook 513 LAZOR - Depthcharge).
+# <file system> <dir> <type> <options> <dump> <pass>
+UUID=${btrfs_uuid}	/                    	btrfs	${BTRFS_OPTS},subvol=/@	0 0
+UUID=${btrfs_uuid}	/home                	btrfs	${BTRFS_OPTS},subvol=/@home	0 0
+UUID=${btrfs_uuid}	/var/cache/pacman/pkg	btrfs	${BTRFS_OPTS},subvol=/@pkg	0 0
+UUID=${btrfs_uuid}	/var/log             	btrfs	${BTRFS_OPTS},subvol=/@log	0 0
+UUID=${btrfs_uuid}	/.snapshots          	btrfs	${BTRFS_OPTS},subvol=/@snapshots	0 0
+UUID=${btrfs_uuid}	/var/lib/omarchy/boot	btrfs	${BTRFS_OPTS},subvol=/@omarchy-boot	0 0
+EOF
+
+  # Locale, timezone, hostname, keyboard.
+  printf '%s\n' "$HOSTNAME" >"$TARGET_MNT/etc/hostname"
+  cat >"$TARGET_MNT/etc/hosts" <<EOF
+127.0.0.1	localhost
+::1		localhost
+127.0.1.1	${HOSTNAME}.localdomain ${HOSTNAME}
+EOF
+  printf 'KEYMAP=%s\n' "$KEYMAP" >"$TARGET_MNT/etc/vconsole.conf"
+  sed -i 's/^#en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' "$TARGET_MNT/etc/locale.gen"
+  printf 'LANG=en_US.UTF-8\n' >"$TARGET_MNT/etc/locale.conf"
+
+  arch-chroot "$TARGET_MNT" ln -sf "/usr/share/zoneinfo/$TIMEZONE" /etc/localtime
+  arch-chroot "$TARGET_MNT" locale-gen >/dev/null
+
+  # Kernel command line for BOTH busybox `encrypt` (omarchy-splash) and systemd `sd-encrypt`.
+  local part_partuuid luks_uuid cmdline
+  part_partuuid=$(blkid -s PARTUUID -o value "$PART_LUKS")
+  luks_uuid=$(blkid -s UUID -o value "$PART_LUKS")
+  [[ -n $part_partuuid && -n $luks_uuid ]] || die "Failed to read PARTUUID/UUID for $PART_LUKS"
+
+  cmdline="cryptdevice=PARTUUID=${part_partuuid}:root:allow-discards,no-read-workqueue,no-write-workqueue"
+  cmdline+=" rd.luks.name=${luks_uuid}=root"
+  cmdline+=" rd.luks.options=${luks_uuid}=discard,no-read-workqueue,no-write-workqueue"
+  cmdline+=" root=/dev/mapper/root rootflags=subvol=@ rootfstype=btrfs rw"
+  cmdline+=" clk_ignore_unused pd_ignore_unused deferred_probe_timeout=30"
+  cmdline+=" zswap.enabled=0 console=tty1 quiet splash loglevel=0 systemd.show_status=false rd.udev.log_level=0 vt.global_cursor_default=0"
+
+  mkdir -p "$TARGET_MNT/etc/kernel" "$TARGET_MNT/etc/omarchy-lazor"
+  printf '%s\n' "$cmdline" >"$TARGET_MNT/etc/kernel/cmdline"
+  printf '%s\n' "$cmdline" >"$TARGET_MNT/etc/omarchy-lazor/cmdline"
+
+  # Create target user with sudo & hardware group access.
+  arch-chroot "$TARGET_MNT" useradd -m -G wheel,video,audio,input,storage,network -c "$FULL_NAME" -s /bin/bash "$USERNAME"
+  printf '%s:%s\n' "$USERNAME" "$USER_PASSWORD" | arch-chroot "$TARGET_MNT" chpasswd
+  printf '%%wheel ALL=(ALL:ALL) ALL\n' >"$TARGET_MNT/etc/sudoers.d/10-wheel"
+  chmod 0440 "$TARGET_MNT/etc/sudoers.d/10-wheel"
+
+  # Enable LAZOR hardware & network services.
+  arch-chroot "$TARGET_MNT" systemctl enable \
+    NetworkManager.service \
+    bluetooth.service \
+    rmtfs.service \
+    omarchy-lazor-boot-bless.service >/dev/null 2>&1 || true
+
+  # Run official Omarchy system & user finalizers inside target chroot!
+  log_info "Running omarchy-apply-system for $USERNAME..."
+  arch-chroot "$TARGET_MNT" /usr/share/omarchy/bin/omarchy-apply-system \
+    --install-user "$USERNAME" --first-install || log_warn "omarchy-apply-system finished with warnings (inspect $LOG_FILE)"
+
+  log_info "Running omarchy-provision-user for $USERNAME..."
+  arch-chroot "$TARGET_MNT" su - "$USERNAME" -c "/usr/share/omarchy/bin/omarchy-provision-user --first-install" || \
+    log_warn "omarchy-provision-user finished with warnings (inspect $LOG_FILE)"
+
+  log_info "Configuring greetd autologin behind LUKS2 prompt..."
+  arch-chroot "$TARGET_MNT" /usr/share/omarchy/bin/omarchy-system-login "$USERNAME" --autologin || true
+  # Always enable greetd explicitly even if omarchy-apply-system hit a chroot warning earlier.
+  arch-chroot "$TARGET_MNT" systemctl enable greetd.service seatd.service >/dev/null 2>&1 || true
+
+  # Wire LAZOR Hyprland monitor/touch/backlight defaults into user's Hyprland config.
+  local hypr_conf="$TARGET_MNT/home/$USERNAME/.config/hypr/hyprland.conf"
+  if [[ -f $hypr_conf ]] && ! grep -q 'default/hypr/lazor.conf' "$hypr_conf"; then
+    printf '\n# Acer Chromebook Spin 513 (LAZOR) display, touch & keyboard backlight\nsource = /usr/share/omarchy/default/hypr/lazor.conf\n' >>"$hypr_conf"
+    arch-chroot "$TARGET_MNT" chown "$USERNAME:$USERNAME" "/home/$USERNAME/.config/hypr/hyprland.conf"
+  fi
+}
+
+build_and_flash_depthcharge_boot() {
+  ui_header "9. Building Initramfs & Flashing Depthcharge KERN-A / KERN-B"
+
+  log_info "Generating target initramfs with LAZOR early-boot display, keyboard & LUKS2 modules..."
+  # Note: mkinitcpio's encrypt hook requests optional dm_integrity which linux-lazor
+  # omits (standard LUKS2 aes-xts-plain64 does not use dm_integrity); the initramfs
+  # is still generated cleanly, so verify the output file rather than aborting on warning.
+  arch-chroot "$TARGET_MNT" mkinitcpio -P || {
+    [[ -s "$TARGET_MNT/boot/initramfs-linux-lazor.img" || -s "$TARGET_MNT/boot/initramfs-linux-omarchy.img" ]] \
+      || die "mkinitcpio failed to generate target initramfs"
+    log_warn "mkinitcpio exited with non-fatal optional module warnings (e.g. dm_integrity); initramfs is present."
+  }
+
+  log_info "Packing signed Depthcharge FIT image and flashing KERN-A + KERN-B on $TARGET_DISK..."
+  arch-chroot "$TARGET_MNT" /usr/bin/omarchy-lazor-boot install-initial --disk "$TARGET_DISK"
+
+  log_info "Verifying vboot kernel signatures on both slots..."
+  vbutil_kernel --verify "$PART_KERN_A" >/dev/null
+  vbutil_kernel --verify "$PART_KERN_B" >/dev/null
+  log_ok "Both KERN-A ($PART_KERN_A) and KERN-B ($PART_KERN_B) passed vboot verification!"
+}
+
+cleanup_and_finish() {
+  ui_header "10. Finishing Up"
+  sync
+  umount -R "$TARGET_MNT" 2>/dev/null || true
+  cryptsetup close root 2>/dev/null || true
+  rm -rf -- "${STAGING_FW:-}" 2>/dev/null || true
+
+  cat <<EOF
+
+Installation complete!
+  - Remove the installer USB/SD stick after power-off/reboot.
+  - On the Developer Mode screen, press Ctrl+D (or wait) to boot Omarchy from internal eMMC.
+  - Enter your LUKS2 passphrase on the boot splash to unlock and auto-login to Omarchy!
+  - Full install log saved to: $LOG_FILE
+
+EOF
+  if ui_confirm "Reboot now into Omarchy?"; then
+    reboot
+  fi
+}
+
+main() {
+  # Silence non-fatal kernel warnings (e.g. ath10k_snoc scan chan info) on tty1
+  # so they do not overwrite the interactive gum TUI.
+  dmesg -n 3 2>/dev/null || true
+  banner
+  preflight_checks
+  ensure_network
+  collect_configuration
+  # Non-interactive install phases: stream full output to both tty and LOG_FILE
+  # so every pacman/mkinitcpio/chroot line is preserved for diagnostics.
+  {
+    extract_firmware_before_wipe
+    partition_encrypt_and_mount
+    install_omarchy_packages
+    configure_target_system
+    build_and_flash_depthcharge_boot
+  } 2>&1 | tee -a "$LOG_FILE"
+  cleanup_and_finish
+}
+
+main "$@"

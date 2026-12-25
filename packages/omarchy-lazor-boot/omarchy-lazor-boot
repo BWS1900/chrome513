@@ -1,0 +1,687 @@
+#!/bin/bash -p
+# omarchy-lazor-boot: Depthcharge A/B FIT boot manager for Acer Chromebook Spin 513 (LAZOR).
+#
+# Packs the installed linux-omarchy arm64 Image (legacy LZ4), mkinitcpio
+# initramfs, and all sc7180-trogdor-lazor*.dtb files into a vboot-signed FIT
+# image (.kpart), writes it to the INACTIVE ChromeOS kernel slot (KERN-A or
+# KERN-B), verifies byte-for-byte readback, and promotes that slot via cgpt
+# with rollback tries (-T 3 -S 0). On successful boot,
+# omarchy-lazor-boot-bless.service marks the booted slot permanent (-S 1 -T 0).
+
+[[ $- == *p* ]] || { echo "omarchy-lazor-boot: launch with bash -p" >&2; exit 1; }
+set -euo pipefail
+export LC_ALL=C
+umask 077
+
+# Sanitize root's environment to prevent BASH_ENV / PATH / Python hijacking.
+root_env_clean() {
+  local entry fd pid clean=0
+  exec {fd}< <(/usr/bin/env -0)
+  pid=$!
+  while IFS= read -r -d '' entry; do
+    case "$entry" in
+      PATH=/usr/bin | HOME=/root | LC_ALL=C | TMPDIR=/tmp | PWD=* | SHLVL=* | _=*) ;;
+      *) clean=1 ;;
+    esac
+  done <&"$fd"
+  exec {fd}<&-
+  wait "$pid" || return 1
+  return "$clean"
+}
+
+if (( EUID == 0 )) && ! root_env_clean; then
+  exec /usr/bin/env -i PATH=/usr/bin HOME=/root LC_ALL=C TMPDIR=/tmp \
+    /bin/bash -p -- "${BASH_SOURCE[0]}" "$@"
+fi
+
+# Unprivileged fixture overrides for automated unit tests (never honored as root).
+LB_ROOT=""
+LB_DISK=""
+LB_PART_A=""
+LB_PART_B=""
+LB_DT_COMPAT=""
+if (( EUID == 0 )); then
+  export PATH=/usr/bin HOME=/root TMPDIR=/tmp
+else
+  LB_ROOT=${OMARCHY_LAZOR_BOOT_ROOT:-}
+  LB_DISK=${OMARCHY_LAZOR_BOOT_DISK:-}
+  LB_PART_A=${OMARCHY_LAZOR_BOOT_PART_A:-}
+  LB_PART_B=${OMARCHY_LAZOR_BOOT_PART_B:-}
+  LB_DT_COMPAT=${OMARCHY_LAZOR_BOOT_DT_COMPAT:-}
+  if [[ -n ${OMARCHY_LAZOR_BOOT_MOCK_BIN:-} ]]; then
+    export PATH="$OMARCHY_LAZOR_BOOT_MOCK_BIN:$PATH"
+  fi
+fi
+
+readonly PROG="omarchy-lazor-boot"
+readonly PREFERRED_KERNELS=("linux-lazor" "linux-omarchy")
+readonly CHROMEOS_KERNEL_GUID_LOWER="fe3a2a5d-4f32-41a7-b725-accc3285a309"
+readonly TROGDOR_MAX_BYTES=$((512 * 1024 * 1024))
+readonly STATE_DIR="${LB_ROOT}/var/lib/omarchy-lazor-boot"
+readonly CMDLINE_FILE_PRIMARY="${LB_ROOT}/etc/kernel/cmdline"
+readonly CMDLINE_FILE_FALLBACK="${LB_ROOT}/etc/omarchy-lazor/cmdline"
+KERNEL_PKGBASE="linux-lazor"
+DTB_DIR_DEFAULT="${LB_ROOT}/boot/dtbs/linux-lazor/qcom"
+KPART_CACHE="${LB_ROOT}/boot/vmlinux-lazor.kpart"
+if (( EUID == 0 )); then
+  readonly LOCK_FILE="/run/lock/${PROG}.lock"
+else
+  readonly LOCK_FILE="${LB_ROOT:-${TMPDIR:-/tmp}}/${PROG}.lock"
+fi
+
+log()  { printf '%s: %s\n' "$PROG" "$*" >&2; }
+die()  { log "ERROR: $*"; exit 1; }
+
+acquire_lock() {
+  mkdir -p "$(dirname "$LOCK_FILE")"
+  exec 9>"$LOCK_FILE"
+  flock -x 9 || die "Could not acquire lock $LOCK_FILE"
+}
+
+is_lazor_hardware() {
+  local compat=""
+  if [[ -n $LB_DT_COMPAT ]]; then
+    compat=$LB_DT_COMPAT
+  elif [[ -r /proc/device-tree/compatible ]]; then
+    compat=$(tr '\0' ' ' </proc/device-tree/compatible 2>/dev/null || true)
+  elif [[ -r /sys/firmware/devicetree/base/compatible ]]; then
+    compat=$(tr '\0' ' ' </sys/firmware/devicetree/base/compatible 2>/dev/null || true)
+  fi
+  [[ $compat == *"google,lazor"* && $compat == *"qcom,sc7180"* ]]
+}
+
+find_devkeys_dir() {
+  local d
+  for d in \
+    "${LB_ROOT}/usr/share/vboot/devkeys" \
+    /usr/share/vboot/devkeys \
+    /usr/share/vboot/testkeys; do
+    if [[ -f "$d/kernel.keyblock" && -f "$d/kernel_data_key.vbprivk" ]]; then
+      printf '%s\n' "$d"
+      return 0
+    fi
+  done
+  return 1
+}
+
+vbutil_cmd() {
+  if command -v vbutil_kernel >/dev/null 2>&1; then
+    vbutil_kernel "$@"
+  elif command -v futility >/dev/null 2>&1; then
+    futility vbutil_kernel "$@"
+  else
+    die "vboot-utils (vbutil_kernel or futility) is not installed"
+  fi
+}
+
+# Resolve the physical backing disk of / (unwrapping Btrfs subvol + LUKS dm-crypt).
+resolve_root_disk() {
+  if [[ -n $LB_DISK ]]; then
+    printf '%s\n' "$LB_DISK"
+    return 0
+  fi
+
+  local src dev parent
+  src=$(findmnt -n -o SOURCE --nofsroot / 2>/dev/null || true)
+  [[ -n $src ]] || die "Unable to determine root mount source"
+  dev=$(readlink -f "$src" 2>/dev/null || printf '%s' "$src")
+
+  # Walk up dm-crypt / partition parents until we reach the whole-disk device.
+  local depth=0
+  while (( depth < 8 )); do
+    local dev_type
+    dev_type=$(lsblk -no TYPE "$dev" 2>/dev/null | head -n1 || true)
+    if [[ $dev_type == "disk" ]]; then
+      printf '%s\n' "$dev"
+      return 0
+    fi
+    parent=$(lsblk -no PKNAME "$dev" 2>/dev/null | head -n1 || true)
+    [[ -n $parent ]] || break
+    dev="/dev/$parent"
+    depth=$((depth + 1))
+  done
+
+  die "Could not resolve backing whole disk from root source '$src'"
+}
+
+part_path_for() {
+  local disk=$1 num=$2
+  if [[ $num == "1" && -n $LB_PART_A ]]; then
+    printf '%s\n' "$LB_PART_A"
+    return 0
+  fi
+  if [[ $num == "2" && -n $LB_PART_B ]]; then
+    printf '%s\n' "$LB_PART_B"
+    return 0
+  fi
+  case "$disk" in
+    *[0-9]) printf '%sp%s\n' "$disk" "$num" ;;
+    *)      printf '%s%s\n'  "$disk" "$num" ;;
+  esac
+}
+
+# Discover KERN-A and KERN-B partition indices on <disk> using cgpt.
+# Prints "<part_a_num> <part_b_num>".
+discover_kernel_slots() {
+  local disk=$1
+  local slot_a="" slot_b=""
+
+  slot_a=$(cgpt find -l KERN-A "$disk" 2>/dev/null | head -n1 || true)
+  slot_b=$(cgpt find -l KERN-B "$disk" 2>/dev/null | head -n1 || true)
+
+  local num_a="" num_b=""
+  if [[ -n $slot_a ]]; then
+    num_a=$(printf '%s\n' "$slot_a" | sed -E 's/.*[^0-9]([0-9]+)$/\1/')
+  fi
+  if [[ -n $slot_b ]]; then
+    num_b=$(printf '%s\n' "$slot_b" | sed -E 's/.*[^0-9]([0-9]+)$/\1/')
+  fi
+
+  # Fallback: locate first two ChromeOS kernel GUID partitions via cgpt show.
+  if [[ -z $num_a || -z $num_b ]]; then
+    local parts=()
+    while IFS= read -r p; do
+      [[ -n $p ]] && parts+=("$p")
+    done < <(cgpt find -t kernel "$disk" 2>/dev/null | sed -E 's/.*[^0-9]([0-9]+)$/\1/' || true)
+    (( ${#parts[@]} >= 2 )) || die "Disk $disk does not have two ChromeOS kernel partitions (KERN-A and KERN-B)"
+    num_a=${num_a:-${parts[0]}}
+    num_b=${num_b:-${parts[1]}}
+  fi
+
+  [[ $num_a != "$num_b" ]] || die "KERN-A and KERN-B resolved to the same partition ($num_a)"
+  printf '%s %s\n' "$num_a" "$num_b"
+}
+
+# Determine which kernel slot (num_a or num_b) is currently active.
+# Checks kernel cmdline `kern_guid=` first, then falls back to highest cgpt priority.
+detect_active_slot() {
+  local disk=$1 num_a=$2 num_b=$3
+  local kguid="" proc_cmdline="${LB_ROOT}/proc/cmdline"
+  [[ -r $proc_cmdline ]] || proc_cmdline="/proc/cmdline"
+
+  if [[ -r $proc_cmdline ]]; then
+    kguid=$(grep -oE 'kern_guid=[0-9a-fA-F-]+' "$proc_cmdline" 2>/dev/null | head -n1 | cut -d= -f2 | tr '[:upper:]' '[:lower:]' || true)
+  fi
+
+  if [[ -n $kguid ]]; then
+    local guid_a guid_b
+    guid_a=$(cgpt show -i "$num_a" -u "$disk" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+    guid_b=$(cgpt show -i "$num_b" -u "$disk" 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)
+    if [[ $kguid == "$guid_a" ]]; then
+      printf '%s\n' "$num_a"
+      return 0
+    elif [[ $kguid == "$guid_b" ]]; then
+      printf '%s\n' "$num_b"
+      return 0
+    fi
+  fi
+
+  local prio_a prio_b
+  prio_a=$(cgpt show -i "$num_a" -P "$disk" 2>/dev/null || echo 0)
+  prio_b=$(cgpt show -i "$num_b" -P "$disk" 2>/dev/null || echo 0)
+  if (( prio_b > prio_a )); then
+    printf '%s\n' "$num_b"
+  else
+    printf '%s\n' "$num_a"
+  fi
+}
+
+# Locate the single installed LAZOR kernel raw arm64 Image (prefers linux-lazor,
+# falls back to linux-omarchy) and sets KERNEL_PKGBASE + DTB_DIR_DEFAULT.
+locate_kernel_image() {
+  local pref pkgbase_file moddir matches=()
+  for pref in "${PREFERRED_KERNELS[@]}"; do
+    matches=()
+    shopt -s nullglob
+    for pkgbase_file in "${LB_ROOT}"/usr/lib/modules/*/pkgbase; do
+      if [[ $(<"$pkgbase_file") == "$pref" ]]; then
+        moddir=$(dirname "$pkgbase_file")
+        if [[ -f "$moddir/vmlinuz" ]]; then
+          matches+=("$moddir/vmlinuz")
+        fi
+      fi
+    done
+    shopt -u nullglob
+    if (( ${#matches[@]} == 1 )); then
+      KERNEL_PKGBASE="$pref"
+      if [[ -d "${LB_ROOT}/boot/dtbs/${pref}/qcom" ]]; then
+        DTB_DIR_DEFAULT="${LB_ROOT}/boot/dtbs/${pref}/qcom"
+      else
+        DTB_DIR_DEFAULT="${LB_ROOT}/boot/dtbs/linux-omarchy/qcom"
+      fi
+      printf '%s\n' "${matches[0]}"
+      return 0
+    elif (( ${#matches[@]} > 1 )); then
+      die "Expected 1 installed $pref kernel image, found ${#matches[@]}"
+    fi
+  done
+
+  die "No installed linux-lazor or linux-omarchy kernel image found under ${LB_ROOT}/usr/lib/modules/"
+}
+
+read_cmdline() {
+  local f="" line=""
+  if [[ -f $CMDLINE_FILE_PRIMARY ]]; then
+    f=$CMDLINE_FILE_PRIMARY
+  elif [[ -f $CMDLINE_FILE_FALLBACK ]]; then
+    f=$CMDLINE_FILE_FALLBACK
+  else
+    return 1
+  fi
+  # Join non-comment lines with single spaces.
+  line=$(grep -vE '^\s*(#|$)' "$f" | tr '\n' ' ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')
+  [[ -n $line ]] || return 1
+  printf '%s\n' "$line"
+}
+
+# Build & verify a signed Depthcharge .kpart in a private staging file.
+stage_kpart() {
+  local kernel=$1 initramfs=$2 cmdline=$3 dtb_dir=$4 out_kpart=$5 max_bytes=$6
+  local keydir
+  keydir=$(find_devkeys_dir) || die "vboot devkeys not found (install vboot-utils)"
+
+  [[ -f $kernel ]]    || die "Kernel image missing: $kernel"
+  [[ -f $initramfs ]] || die "Initramfs missing: $initramfs"
+  [[ -d $dtb_dir ]]   || die "DTB directory missing: $dtb_dir"
+
+  local magic
+  magic=$(dd if="$kernel" bs=1 skip=56 count=4 status=none | od -An -tx1 | tr -d ' \n')
+  [[ $magic == "41524d64" ]] || die "Kernel '$kernel' is not a raw ARM64 Image (ARMd magic missing)"
+
+  local dtbs=()
+  shopt -s nullglob
+  dtbs=("$dtb_dir"/sc7180-trogdor-lazor*.dtb)
+  shopt -u nullglob
+  (( ${#dtbs[@]} > 0 )) || die "No sc7180-trogdor-lazor*.dtb files found in $dtb_dir"
+
+  local tmp
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/${PROG}.XXXXXX")
+  trap 'rm -rf -- "${tmp:-}"' RETURN
+
+  local kern_lz4="$tmp/Image.lz4"
+  # Depthcharge FIT CompressionLz4 calls ulz4fn() (standard LZ4F frame, NOT legacy -l).
+  lz4 -z -9 -f "$kernel" "$kern_lz4" >/dev/null 2>&1
+
+  local initrd_copy="$tmp/initramfs.img"
+  cp -f -- "$initramfs" "$initrd_copy"
+
+  local its="$tmp/kernel.its" fit="$tmp/kernel.itb"
+  {
+    cat <<EOF
+/dts-v1/;
+
+/ {
+    description = "Omarchy Linux for Chromebook 513 (LAZOR)";
+    #address-cells = <1>;
+
+    images {
+        kernel-1 {
+            description = "linux-omarchy arm64";
+            data = /incbin/("Image.lz4");
+            type = "kernel_noload";
+            arch = "arm64";
+            os = "linux";
+            compression = "lz4";
+            load = <0>;
+            entry = <0>;
+        };
+
+        ramdisk-1 {
+            description = "Omarchy initramfs";
+            data = /incbin/("initramfs.img");
+            type = "ramdisk";
+            arch = "arm64";
+            os = "linux";
+            compression = "none";
+        };
+EOF
+    local idx=1 dtb base dcopy compat_raw compat_list tok
+    for dtb in "${dtbs[@]}"; do
+      base=$(basename "$dtb" .dtb)
+      dcopy="$tmp/${base}.dtb"
+      cp -f -- "$dtb" "$dcopy"
+      cat <<EOF
+
+        fdt-${idx} {
+            description = "${base}";
+            data = /incbin/("${base}.dtb");
+            type = "flat_dt";
+            arch = "arm64";
+            compression = "none";
+            hash-1 {
+                algo = "sha1";
+            };
+        };
+EOF
+      idx=$((idx + 1))
+    done
+
+    printf '    };\n\n    configurations {\n'
+    idx=1
+    for dtb in "${dtbs[@]}"; do
+      base=$(basename "$dtb" .dtb)
+      dcopy="$tmp/${base}.dtb"
+      compat_raw=$(fdtget -t s "$dcopy" / compatible 2>/dev/null || true)
+      compat_list=""
+      for tok in $compat_raw; do
+        compat_list+="${compat_list:+, }\"${tok}\""
+      done
+      cat <<EOF
+        conf-${idx} {
+            description = "${base}";
+            compatible = ${compat_list};
+            kernel = "kernel-1";
+            fdt = "fdt-${idx}";
+            ramdisk = "ramdisk-1";
+        };
+EOF
+      idx=$((idx + 1))
+    done
+    printf '    };\n};\n'
+  } >"$its"
+
+  (cd "$tmp" && mkimage -D "-I dts -O dtb -p 2048" -f "kernel.its" "kernel.itb" >/dev/null)
+
+  local cmd_f="$tmp/cmdline" bl_f="$tmp/bootloader.bin"
+  printf '%s\n' "$cmdline" >"$cmd_f"
+  dd if=/dev/zero of="$bl_f" bs=512 count=1 status=none
+
+  local staged="$tmp/vmlinux.kpart"
+  vbutil_cmd \
+    --pack "$staged" \
+    --keyblock "$keydir/kernel.keyblock" \
+    --signprivate "$keydir/kernel_data_key.vbprivk" \
+    --version 1 \
+    --config "$cmd_f" \
+    --bootloader "$bl_f" \
+    --vmlinuz "$fit" \
+    --arch arm >/dev/null
+
+  if [[ -f "$keydir/kernel_subkey.vbpubk" ]]; then
+    vbutil_cmd --verify "$staged" --signpubkey "$keydir/kernel_subkey.vbpubk" >/dev/null
+  else
+    vbutil_cmd --verify "$staged" >/dev/null
+  fi
+
+  local size
+  size=$(stat -c '%s' "$staged")
+  (( size <= TROGDOR_MAX_BYTES )) || die "kpart ($size bytes) exceeds Trogdor 512 MiB Depthcharge ceiling"
+  (( size <= max_bytes )) || die "kpart ($size bytes) exceeds target KERN partition size ($max_bytes bytes)"
+
+  mkdir -p "$(dirname "$out_kpart")"
+  cp -f -- "$staged" "$out_kpart"
+  chmod 0644 "$out_kpart"
+}
+
+partition_byte_size() {
+  local part=$1
+  if [[ -b $part ]]; then
+    blockdev --getsize64 "$part"
+  elif [[ -f $part ]]; then
+    stat -c '%s' "$part"
+  else
+    die "Partition target does not exist: $part"
+  fi
+}
+
+write_and_verify_partition() {
+  local src=$1 dst=$2
+  local size
+  size=$(stat -c '%s' "$src")
+  local part_bytes
+  part_bytes=$(partition_byte_size "$dst")
+  (( size <= part_bytes )) || die "Image ($size bytes) does not fit in $dst ($part_bytes bytes)"
+
+  dd if="$src" of="$dst" bs=4M conv=fsync,notrunc status=none
+  sync
+
+  # Read back exact written byte count and compare.
+  if ! cmp -n "$size" -s "$src" "$dst"; then
+    die "Readback verification FAILED after writing $dst"
+  fi
+}
+
+cmd_update() {
+  local hook_mode=0
+  while (( $# > 0 )); do
+    case "$1" in
+      --hook) hook_mode=1; shift ;;
+      *)      die "update: unknown option $1" ;;
+    esac
+  done
+
+  if (( hook_mode )) && ! is_lazor_hardware; then
+    log "Non-LAZOR hardware detected in --hook mode; skipping Depthcharge flash."
+    return 0
+  fi
+
+  if (( hook_mode )) && [[ ! -f "$STATE_DIR/state" ]]; then
+    log "Initial Depthcharge install not yet completed ($STATE_DIR/state absent); skipping hook."
+    return 0
+  fi
+
+  local cmdline=""
+  if ! cmdline=$(read_cmdline); then
+    if (( hook_mode )); then
+      log "No configured kernel cmdline yet; skipping hook update."
+      return 0
+    fi
+    die "Missing kernel command line at $CMDLINE_FILE_PRIMARY or $CMDLINE_FILE_FALLBACK"
+  fi
+
+  if [[ $cmdline != *"root="* ]]; then
+    if (( hook_mode )); then
+      log "Kernel cmdline lacks root=; skipping hook update."
+      return 0
+    fi
+    die "Kernel cmdline does not specify root=: $cmdline"
+  fi
+
+  acquire_lock
+
+  local disk num_a num_b active inactive target_part active_part
+  disk=$(resolve_root_disk)
+  read -r num_a num_b < <(discover_kernel_slots "$disk")
+  active=$(detect_active_slot "$disk" "$num_a" "$num_b")
+  if [[ $active == "$num_a" ]]; then
+    inactive=$num_b
+  else
+    inactive=$num_a
+  fi
+
+  target_part=$(part_path_for "$disk" "$inactive")
+  active_part=$(part_path_for "$disk" "$active")
+
+  local kernel initramfs target_bytes
+  kernel=$(locate_kernel_image)
+  # Ensure KERNEL_PKGBASE and DTB_DIR_DEFAULT reflect the detected kernel.
+  if [[ -f "${LB_ROOT}/boot/initramfs-linux-lazor.img" ]]; then
+    KERNEL_PKGBASE="linux-lazor"
+    DTB_DIR_DEFAULT="${LB_ROOT}/boot/dtbs/linux-lazor/qcom"
+  elif [[ -f "${LB_ROOT}/boot/initramfs-linux-omarchy.img" ]]; then
+    KERNEL_PKGBASE="linux-omarchy"
+    DTB_DIR_DEFAULT="${LB_ROOT}/boot/dtbs/linux-omarchy/qcom"
+  fi
+  initramfs="${LB_ROOT}/boot/initramfs-${KERNEL_PKGBASE}.img"
+  target_bytes=$(partition_byte_size "$target_part")
+
+  log "Building signed Depthcharge FIT image for inactive slot $inactive ($target_part)..."
+  stage_kpart "$kernel" "$initramfs" "$cmdline" "$DTB_DIR_DEFAULT" "$KPART_CACHE" "$target_bytes"
+
+  # Skip redundant flash if target slot already holds identical bytes and is active-next.
+  local kpart_size
+  kpart_size=$(stat -c '%s' "$KPART_CACHE")
+  if cmp -n "$kpart_size" -s "$KPART_CACHE" "$active_part" 2>/dev/null; then
+    log "Active slot $active already matches freshly built kpart; no flash needed."
+    return 0
+  fi
+
+  log "Flashing $(stat -c '%s' "$KPART_CACHE") bytes to $target_part (active fallback remains slot $active)..."
+  write_and_verify_partition "$KPART_CACHE" "$target_part"
+
+  # Ensure active slot stays known-good fallback at priority 5, and promote newly
+  # flashed inactive slot to priority 10 with 3 tries (-T 3 -S 0) so Depthcharge
+  # automatically falls back if the new kernel fails to boot!
+  cgpt add -i "$active"   -P 5  -S 1 -T 0 "$disk"
+  cgpt add -i "$inactive" -P 10 -S 0 -T 3 "$disk"
+
+  mkdir -p "$STATE_DIR"
+  printf 'active=%s\npending=%s\nupdated=%s\n' "$active" "$inactive" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$STATE_DIR/state"
+
+  log "Updated slot $inactive ($target_part) with priority 10 (tries=3). Reboot to boot new image; slot $active remains fallback."
+}
+
+cmd_install_initial() {
+  local disk="" cmdline="" kernel="" initramfs="" dtb_dir=""
+  while (( $# > 0 )); do
+    case "$1" in
+      --disk)      disk=$2; shift 2 ;;
+      --cmdline)   cmdline=$2; shift 2 ;;
+      --kernel)    kernel=$2; shift 2 ;;
+      --initramfs) initramfs=$2; shift 2 ;;
+      --dtbs-dir)  dtb_dir=$2; shift 2 ;;
+      *)           die "install-initial: unknown option $1" ;;
+    esac
+  done
+
+  [[ -n $disk ]] || die "install-initial requires --disk"
+  [[ -n $cmdline ]] || cmdline=$(read_cmdline) || die "install-initial requires --cmdline"
+  [[ -n $kernel ]] || kernel=$(locate_kernel_image)
+  if [[ -f "${LB_ROOT}/boot/initramfs-linux-lazor.img" ]]; then
+    KERNEL_PKGBASE="linux-lazor"
+    DTB_DIR_DEFAULT="${LB_ROOT}/boot/dtbs/linux-lazor/qcom"
+  elif [[ -f "${LB_ROOT}/boot/initramfs-linux-omarchy.img" ]]; then
+    KERNEL_PKGBASE="linux-omarchy"
+    DTB_DIR_DEFAULT="${LB_ROOT}/boot/dtbs/linux-omarchy/qcom"
+  fi
+  [[ -n $initramfs ]] || initramfs="${LB_ROOT}/boot/initramfs-${KERNEL_PKGBASE}.img"
+  [[ -n $dtb_dir ]] || dtb_dir="$DTB_DIR_DEFAULT"
+
+  acquire_lock
+
+  local num_a num_b part_a part_b bytes_a bytes_b limit
+  read -r num_a num_b < <(discover_kernel_slots "$disk")
+  part_a=$(part_path_for "$disk" "$num_a")
+  part_b=$(part_path_for "$disk" "$num_b")
+  bytes_a=$(partition_byte_size "$part_a")
+  bytes_b=$(partition_byte_size "$part_b")
+  limit=$(( bytes_a < bytes_b ? bytes_a : bytes_b ))
+
+  log "Building initial Depthcharge FIT image for $disk (KERN-A=$part_a, KERN-B=$part_b)..."
+  stage_kpart "$kernel" "$initramfs" "$cmdline" "$dtb_dir" "$KPART_CACHE" "$limit"
+
+  write_and_verify_partition "$KPART_CACHE" "$part_a"
+  write_and_verify_partition "$KPART_CACHE" "$part_b"
+
+  # Mark KERN-A as primary (trial until first-boot bless), KERN-B as ready fallback.
+  cgpt add -i "$num_a" -P 10 -S 0 -T 5 "$disk"
+  cgpt add -i "$num_b" -P 5  -S 1 -T 0 "$disk"
+
+  mkdir -p "$STATE_DIR"
+  printf 'active=%s\nfallback=%s\ninstalled=%s\n' "$num_a" "$num_b" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >"$STATE_DIR/state"
+
+  log "Flashed and verified KERN-A ($part_a) and KERN-B ($part_b) on $disk."
+}
+
+cmd_bless() {
+  if ! is_lazor_hardware && [[ -z $LB_DISK ]]; then
+    log "Not running on LAZOR hardware; skipping bless."
+    return 0
+  fi
+
+  acquire_lock
+
+  local disk num_a num_b active succ tries
+  disk=$(resolve_root_disk)
+  read -r num_a num_b < <(discover_kernel_slots "$disk")
+  active=$(detect_active_slot "$disk" "$num_a" "$num_b")
+
+  succ=$(cgpt show -i "$active" -S "$disk" 2>/dev/null || echo 0)
+  tries=$(cgpt show -i "$active" -T "$disk" 2>/dev/null || echo 0)
+  if [[ $succ == "1" && $tries == "0" ]]; then
+    log "Slot $active is already blessed (S=1, T=0)."
+    return 0
+  fi
+
+  cgpt add -i "$active" -S 1 -T 0 "$disk"
+  log "Blessed booted kernel slot $active on $disk (S=1, T=0)."
+}
+
+cmd_status() {
+  local disk num_a num_b active
+  disk=$(resolve_root_disk)
+  read -r num_a num_b < <(discover_kernel_slots "$disk")
+  active=$(detect_active_slot "$disk" "$num_a" "$num_b")
+
+  printf 'Disk:        %s\n' "$disk"
+  printf 'Active slot: %s\n' "$active"
+  local slot
+  for slot in "$num_a" "$num_b"; do
+    printf '  Slot %s (%s): P=%s T=%s S=%s\n' \
+      "$slot" \
+      "$(part_path_for "$disk" "$slot")" \
+      "$(cgpt show -i "$slot" -P "$disk" 2>/dev/null || echo '?')" \
+      "$(cgpt show -i "$slot" -T "$disk" 2>/dev/null || echo '?')" \
+      "$(cgpt show -i "$slot" -S "$disk" 2>/dev/null || echo '?')"
+  done
+  printf 'Cmdline:     %s\n' "$(read_cmdline 2>/dev/null || echo '<unset>')"
+  printf 'DTB dir:     %s (%d LAZOR DTBs)\n' \
+    "$DTB_DIR_DEFAULT" \
+    "$(find "$DTB_DIR_DEFAULT" -maxdepth 1 -name 'sc7180-trogdor-lazor*.dtb' 2>/dev/null | wc -l)"
+}
+
+cmd_verify() {
+  local disk num_a num_b part_a part_b
+  disk=$(resolve_root_disk)
+  read -r num_a num_b < <(discover_kernel_slots "$disk")
+  part_a=$(part_path_for "$disk" "$num_a")
+  part_b=$(part_path_for "$disk" "$num_b")
+
+  local slot part
+  for slot in "$num_a" "$num_b"; do
+    part=$(part_path_for "$disk" "$slot")
+    log "Verifying vboot signature on slot $slot ($part)..."
+    vbutil_cmd --verify "$part" >/dev/null
+  done
+  log "Both KERN-A ($part_a) and KERN-B ($part_b) passed vboot verification."
+}
+
+usage() {
+  cat <<EOF
+Usage: $PROG <command> [options]
+
+Commands:
+  update [--hook]            Rebuild FIT image and flash inactive A/B kernel slot
+  install-initial [options]  Flash initial KERN-A and KERN-B slots during install
+  bless                      Mark currently booted slot successful (cgpt -S 1 -T 0)
+  status                     Show A/B kernel slot priorities, tries, and cmdline
+  verify                     Verify vboot signatures on both KERN-A and KERN-B
+  setup-boot | update-verify | update-takeover | provision-* | luks-slots
+                             Omarchy lifecycle dispatch operations
+EOF
+}
+
+main() {
+  local subcmd=${1:-}
+  [[ -n $subcmd ]] || { usage >&2; exit 2; }
+  shift
+
+  case "$subcmd" in
+    update)          cmd_update "$@" ;;
+    install-initial) cmd_install_initial "$@" ;;
+    bless)           cmd_bless "$@" ;;
+    status)          cmd_status "$@" ;;
+    verify)          cmd_verify "$@" ;;
+    setup-boot)      cmd_update --hook ;;
+    update-verify)   cmd_verify ;;
+    update-takeover) cmd_update --hook ;;
+    provision-prepare|provision-commit|provision-verify|luks-slots)
+      # No-op unless cmdline/initramfs changed; safe lifecycle dispatch targets.
+      exit 0
+      ;;
+    -h|--help)       usage ;;
+    *)               die "Unknown command: $subcmd" ;;
+  esac
+}
+
+main "$@"

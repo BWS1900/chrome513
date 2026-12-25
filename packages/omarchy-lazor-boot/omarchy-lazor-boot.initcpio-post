@@ -1,0 +1,13 @@
+#!/bin/bash -p
+# mkinitcpio post hook: whenever /boot/initramfs-linux-omarchy.img is rebuilt,
+# automatically pack, sign, and flash the inactive Depthcharge kernel slot.
+set -euo pipefail
+
+initramfs="${2:-}"
+case "$initramfs" in
+  /boot/initramfs-linux-lazor.img|/boot/initramfs-linux-omarchy.img) ;;
+  *) exit 0 ;;
+esac
+[[ -x /usr/bin/omarchy-lazor-boot ]] || exit 0
+
+exec /usr/bin/omarchy-lazor-boot update --hook

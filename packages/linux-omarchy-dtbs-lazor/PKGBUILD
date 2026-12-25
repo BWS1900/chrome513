@@ -1,0 +1,29 @@
+# Maintainer: chrome513 Contributors
+
+pkgname=linux-omarchy-dtbs-lazor
+pkgver=7.3
+pkgrel=1
+pkgdesc='Compiled SC7180 Trogdor LAZOR device tree blobs for linux-omarchy (Chromebook 513)'
+arch=('aarch64')
+url='https://github.com/torvalds/linux'
+license=('GPL-2.0-only')
+depends=('linux-omarchy')
+options=('!debug' '!strip')
+
+# Expects compiled sc7180-trogdor-lazor*.dtb files to be placed in $startdir/dtbs/
+# by scripts/build-dtbs.sh prior to running makepkg.
+package() {
+  local dtb_src="$startdir/dtbs"
+  local dtbs=()
+  shopt -s nullglob
+  dtbs=("$dtb_src"/sc7180-trogdor-lazor*.dtb)
+  shopt -u nullglob
+
+  if (( ${#dtbs[@]} == 0 )); then
+    echo "ERROR: No sc7180-trogdor-lazor*.dtb found in $dtb_src (run scripts/build-dtbs.sh first)" >&2
+    return 1
+  fi
+
+  install -Dm644 -t "$pkgdir/boot/dtbs/linux-omarchy/qcom" "${dtbs[@]}"
+  install -Dm644 -t "$pkgdir/usr/share/$pkgname/qcom" "${dtbs[@]}"
+}

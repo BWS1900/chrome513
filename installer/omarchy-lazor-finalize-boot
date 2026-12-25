@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Finalize an already-installed Omarchy LUKS2+Btrfs root on internal eMMC by
+# unlocking it, flashing + verifying Depthcharge KERN-A and KERN-B, and closing
+# cleanly — avoids re-downloading 877 packages if Step 9 was interrupted!
+
+set -euo pipefail
+
+# shellcheck source=scripts/lib/common.sh
+source /usr/lib/omarchy-lazor-installer/common.sh
+
+require_root
+dmesg -n 3 2>/dev/null || true
+
+printf '\n=== Finalize Existing Omarchy Install (Flash Depthcharge KERN-A & KERN-B) ===\n\n'
+
+# Locate the OMARCHY-LUKS partition automatically.
+PART_LUKS=$(blkid -t PARTLABEL=OMARCHY-LUKS -o device 2>/dev/null | head -n1 || true)
+[[ -n $PART_LUKS && -b $PART_LUKS ]] || die "Could not find partition labeled OMARCHY-LUKS on internal storage"
+
+PARENT_NAME=$(lsblk -no PKNAME "$PART_LUKS" | head -n1)
+TARGET_DISK="/dev/$PARENT_NAME"
+PART_KERN_A=$(part_path "$TARGET_DISK" 1)
+PART_KERN_B=$(part_path "$TARGET_DISK" 2)
+
+log_info "Found installed Omarchy disk: $TARGET_DISK (LUKS=$PART_LUKS, KERN-A=$PART_KERN_A, KERN-B=$PART_KERN_B)"
+
+cleanup() {
+  set +e
+  sync
+  umount -R /mnt 2>/dev/null || true
+  cryptsetup close root 2>/dev/null || true
+}
+trap cleanup EXIT
+
+umount -R /mnt 2>/dev/null || true
+cryptsetup close root 2>/dev/null || true
+
+# Unlock LUKS2 root (prompts interactively on /dev/tty).
+cryptsetup open "$PART_LUKS" root </dev/tty
+
+mkdir -p /mnt
+mount -o rw,noatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvol=/@ /dev/mapper/root /mnt
+
+[[ -s /mnt/boot/initramfs-linux-lazor.img ]] || {
+  log_info "Initramfs not found; rebuilding with mkinitcpio..."
+  arch-chroot /mnt mkinitcpio -P || [[ -s /mnt/boot/initramfs-linux-lazor.img ]]
+}
+
+log_info "Flashing signed Depthcharge FIT image to $PART_KERN_A and $PART_KERN_B..."
+arch-chroot /mnt /usr/bin/omarchy-lazor-boot install-initial --disk "$TARGET_DISK"
+
+log_info "Verifying vboot kernel signatures on both slots..."
+vbutil_kernel --verify "$PART_KERN_A" >/dev/null
+vbutil_kernel --verify "$PART_KERN_B" >/dev/null
+cgpt show "$TARGET_DISK"
+
+cleanup
+trap - EXIT
+
+log_ok "SUCCESS! Both KERN-A ($PART_KERN_A) and KERN-B ($PART_KERN_B) are flashed and verified!"
+printf '\nRemove the USB drive after power-off/reboot and press Ctrl+D to boot Omarchy!\n\n'
+read -r -p "Reboot now? [y/N]: " ans </dev/tty
+if [[ $ans =~ ^[Yy]$ ]]; then
+  reboot
+fi

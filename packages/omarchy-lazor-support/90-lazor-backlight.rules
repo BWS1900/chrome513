@@ -1,0 +1,4 @@
+# Allow members of the video group (and brightnessctl) to adjust LAZOR's
+# internal eDP panel backlight and ChromeOS EC keyboard backlight.
+ACTION=="add", SUBSYSTEM=="leds", KERNEL=="cros_ec::kbd_backlight", RUN+="/usr/bin/chgrp video /sys$devpath/brightness", RUN+="/usr/bin/chmod g+w /sys$devpath/brightness"
+ACTION=="add", SUBSYSTEM=="backlight", RUN+="/usr/bin/chgrp video /sys$devpath/brightness", RUN+="/usr/bin/chmod g+w /sys$devpath/brightness"

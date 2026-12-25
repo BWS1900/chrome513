@@ -1,0 +1,65 @@
+# Maintainer: chrome513 Contributors
+
+pkgname=omarchy-lazor-boot
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Depthcharge A/B FIT boot manager and pacman/mkinitcpio hooks for Acer Chromebook Spin 513 (LAZOR)'
+arch=('aarch64')
+url='https://github.com/omacom/omarchy'
+license=('MIT')
+depends=(
+  'bash'
+  'btrfs-progs'
+  'coreutils'
+  'cryptsetup'
+  'diffutils'
+  'dtc'
+  'findutils'
+  'grep'
+  'linux-lazor'
+  'lz4'
+  'mkinitcpio'
+  'sed'
+  'uboot-tools'
+  'util-linux'
+  'vboot-utils'
+)
+# Prevent UEFI UKI hooks from interfering with Depthcharge FIT boot images.
+conflicts=('limine-mkinitcpio-hook' 'omarchy-boot-systemd')
+backup=('etc/mkinitcpio.conf.d/90-omarchy-lazor.conf')
+options=('!debug' '!strip')
+source=(
+  'omarchy-lazor-boot'
+  'omarchy-lazor-boot.initcpio-post'
+  '95-omarchy-lazor-boot.hook'
+  'omarchy-lazor-boot-bless.service'
+  '90-omarchy-lazor.conf'
+  'devkeys/kernel.keyblock'
+  'devkeys/kernel_data_key.vbprivk'
+  'devkeys/kernel_subkey.vbpubk'
+)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+package() {
+  local lib="$pkgdir/usr/lib/omarchy/lazor-boot" op
+
+  install -Dm755 omarchy-lazor-boot "$pkgdir/usr/bin/omarchy-lazor-boot"
+  install -Dm755 omarchy-lazor-boot.initcpio-post "$pkgdir/usr/lib/initcpio/post/omarchy-lazor-boot"
+  install -Dm644 95-omarchy-lazor-boot.hook "$pkgdir/usr/share/libalpm/hooks/95-omarchy-lazor-boot.hook"
+  install -Dm644 90-omarchy-lazor.conf "$pkgdir/etc/mkinitcpio.conf.d/90-omarchy-lazor.conf"
+  install -Dm644 omarchy-lazor-boot-bless.service "$pkgdir/usr/lib/systemd/system/omarchy-lazor-boot-bless.service"
+  install -Dm644 -t "$pkgdir/usr/share/vboot/devkeys" \
+    kernel.keyblock kernel_data_key.vbprivk kernel_subkey.vbpubk
+
+  install -dm755 "$pkgdir/usr/lib/systemd/system/multi-user.target.wants"
+  ln -s ../omarchy-lazor-boot-bless.service \
+    "$pkgdir/usr/lib/systemd/system/multi-user.target.wants/omarchy-lazor-boot-bless.service"
+
+  # Omarchy lifecycle dispatch hooks.
+  install -dm755 "$lib"
+  for op in provision-prepare provision-commit provision-verify luks-slots \
+    update-verify update-takeover setup-boot; do
+    printf '#!/bin/bash -p\nexec /usr/bin/omarchy-lazor-boot %s "$@"\n' "$op" >"$lib/$op"
+  done
+  chmod 755 "$lib"/*
+}

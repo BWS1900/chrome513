@@ -1,0 +1,12 @@
+[Unit]
+Description=Bless booted Depthcharge A/B kernel slot (Chromebook 513 LAZOR)
+After=local-fs.target multi-user.target
+ConditionPathExists=/usr/bin/omarchy-lazor-boot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/omarchy-lazor-boot bless
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

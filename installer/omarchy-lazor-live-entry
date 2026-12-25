@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# TTY1 entry point on the Depthcharge live installer USB/SD image.
+# Uses rock-solid pure-bash console prompts (never triggers gum v2 / bubbletea
+# slice panics or OSC timeouts on Linux VT tty1).
+
+set -euo pipefail
+
+# Ensure standard PATH is always present in rescue shells.
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin"
+
+# Silence non-fatal kernel warnings on tty1 so they never overwrite prompts.
+dmesg -n 3 2>/dev/null || true
+
+while true; do
+  clear 2>/dev/null || true
+  cat <<'EOF'
+========================================================================
+  Omarchy Depthcharge Live Installer — Acer Chromebook Spin 513 (LAZOR)
+========================================================================
+
+  1) Install Omarchy to Internal Storage (LUKS2 + Btrfs)
+  2) Finalize & Flash Boot Slots (Resume Existing Install on eMMC)
+  3) Open Root Rescue Shell
+  4) Inspect Hardware & Device Tree
+  5) Reboot
+  6) Power Off
+
+EOF
+  read -r -p "Choose [1-6]: " n </dev/tty || n=3
+
+  case "$n" in
+    1)
+      /usr/bin/omarchy-lazor-installer || {
+        printf '\nInstaller exited with status %s. Press Enter to return to menu...\n' "$?"
+        read -r _ </dev/tty || true
+      }
+      ;;
+    2)
+      /usr/bin/omarchy-lazor-finalize-boot || {
+        printf '\nFinalize exited with status %s. Press Enter to return to menu...\n' "$?"
+        read -r _ </dev/tty || true
+      }
+      ;;
+    3)
+      printf '\nType "exit" to return to the installer menu.\n\n'
+      OMARCHY_LIVE_SHELL=1 bash --noprofile || true
+      ;;
+    4)
+      printf '\n--- Device Tree Compatible ---\n'
+      tr '\0' '\n' </proc/device-tree/compatible 2>/dev/null || echo "<unavailable>"
+      printf '\n--- Kernel ---\n'
+      uname -a
+      printf '\n--- Block Devices ---\n'
+      lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,PARTLABEL,MOUNTPOINT
+      printf '\n--- Network Interfaces ---\n'
+      ip -br addr
+      printf '\n--- Wi-Fi Status ---\n'
+      nmcli dev status 2>/dev/null || true
+      printf '\nPress Enter to continue...\n'
+      read -r _ </dev/tty || true
+      ;;
+    5)
+      reboot
+      ;;
+    6)
+      poweroff
+      ;;
+    *)
+      printf 'Invalid selection. Press Enter to try again...\n'
+      read -r _ </dev/tty || true
+      ;;
+  esac
+done

@@ -1,0 +1,50 @@
+# Live USB/SD installer rootfs packages for Acer Chromebook Spin 513 (LAZOR).
+# Kept lean so the live installer boots fast from USB-C/USB-A and has every tool
+# required to connect to Wi-Fi, extract ChromeOS firmware, partition eMMC with
+# Depthcharge GPT + LUKS2 + Btrfs, pacstrap Full Omarchy, and sign/flash KERN-A/B.
+
+base
+linux-lazor
+linux-firmware-qcom
+linux-firmware-atheros
+linux-firmware-whence
+archlinuxarm-keyring
+omarchy-keyring
+mkinitcpio
+btrfs-progs
+cryptsetup
+dosfstools
+e2fsprogs
+gptfdisk
+parted
+util-linux
+arch-install-scripts
+pacman-contrib
+vboot-utils
+uboot-tools
+dtc
+lz4
+xz
+zstd
+squashfs-tools
+networkmanager
+iwd
+wpa_supplicant
+wireless-regdb
+qrtr-git
+rmtfs-git
+gum
+jq
+curl
+ca-certificates
+openssh
+tmux
+less
+vim
+git
+python
+kbd
+terminus-font
+brightnessctl
+alsa-utils
+alsa-ucm-conf

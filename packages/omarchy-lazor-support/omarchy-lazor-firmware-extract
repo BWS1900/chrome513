@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# omarchy-lazor-firmware-extract: Safely extracts Qualcomm SC7180 LAZOR vendor
+# firmware blobs (modem/Wi-Fi remoteproc, Adreno zap shader, rmtfs modem_fs,
+# WCN3990 board data, and ChromeOS ALSA UCM profiles if present) from an
+# existing ChromeOS root partition or directory before wiping internal eMMC.
+
+set -euo pipefail
+
+SOURCE_ROOT=""
+SOURCE_DISK=""
+DEST_DIR=""
+BACKUP_DIR=""
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") --dest <dir> (--source-root <dir> | --source-disk <block_dev>) [--backup-dir <dir>]
+
+Extracts LAZOR vendor firmware blobs needed for SC7180 Wi-Fi (ath10k_snoc /
+WCN3990), Bluetooth (qca), Adreno 618 GPU, Venus video, and rmtfs.
+
+Options:
+  --source-root DIR   Mounted ChromeOS root directory (read-only)
+  --source-disk DEV   ChromeOS block device (auto-mounts ROOT-A/ROOT-B read-only)
+  --dest DIR          Destination firmware root (e.g. /mnt/usr/lib/firmware)
+  --backup-dir DIR    Optional directory to save a tar.gz backup of extracted firmware
+  -h, --help          Show this help
+EOF
+}
+
+while (( $# > 0 )); do
+  case "$1" in
+    --source-root) SOURCE_ROOT=$2; shift 2 ;;
+    --source-disk) SOURCE_DISK=$2; shift 2 ;;
+    --dest)        DEST_DIR=$2; shift 2 ;;
+    --backup-dir)  BACKUP_DIR=$2; shift 2 ;;
+    -h|--help)     usage; exit 0 ;;
+    *)             echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+
+[[ -n $DEST_DIR ]] || { echo "ERROR: --dest is required" >&2; exit 2; }
+if [[ -z $SOURCE_ROOT && -z $SOURCE_DISK ]]; then
+  echo "ERROR: Either --source-root or --source-disk is required" >&2
+  exit 2
+fi
+
+MOUNT_TMP=""
+cleanup() {
+  if [[ -n $MOUNT_TMP ]] && mountpoint -q "$MOUNT_TMP" 2>/dev/null; then
+    umount "$MOUNT_TMP" 2>/dev/null || true
+  fi
+  if [[ -n $MOUNT_TMP && -d $MOUNT_TMP ]]; then
+    rmdir "$MOUNT_TMP" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+
+if [[ -n $SOURCE_DISK && -z $SOURCE_ROOT ]]; then
+  MOUNT_TMP=$(mktemp -d "${TMPDIR:-/tmp}/cros-root-ro.XXXXXX")
+  local_part=""
+  for label in ROOT-A ROOT-B; do
+    local_part=$(blkid -t "PARTLABEL=$label" -o device "$SOURCE_DISK"* 2>/dev/null | head -n1 || true)
+    if [[ -n $local_part ]]; then
+      if mount -o ro,noload "$local_part" "$MOUNT_TMP" 2>/dev/null || mount -o ro "$local_part" "$MOUNT_TMP" 2>/dev/null; then
+        SOURCE_ROOT="$MOUNT_TMP"
+        echo "Mounted ChromeOS $label ($local_part) read-only at $MOUNT_TMP" >&2
+        break
+      fi
+    fi
+  done
+  if [[ -z $SOURCE_ROOT ]]; then
+    echo "WARN: No mountable ChromeOS ROOT-A/ROOT-B partition found on $SOURCE_DISK" >&2
+    exit 0
+  fi
+fi
+
+# Locate firmware root inside ChromeOS (/lib/firmware or /usr/lib/firmware).
+FW_SRC=""
+for candidate in "$SOURCE_ROOT/lib/firmware" "$SOURCE_ROOT/usr/lib/firmware"; do
+  if [[ -d $candidate ]]; then
+    FW_SRC="$candidate"
+    break
+  fi
+done
+
+mkdir -p "$DEST_DIR"
+extracted=0
+
+copy_tree_if_exists() {
+  local rel=$1
+  if [[ -e "$FW_SRC/$rel" ]]; then
+    mkdir -p "$DEST_DIR/$(dirname "$rel")"
+    cp -a --no-preserve=ownership "$FW_SRC/$rel" "$DEST_DIR/$(dirname "$rel")/"
+    extracted=$((extracted + 1))
+  fi
+}
+
+if [[ -n $FW_SRC ]]; then
+  # SC7180 Trogdor / Lazor vendor modem, ADSP, IPA, GPU zap, Wi-Fi, BT blobs
+  copy_tree_if_exists "qcom/sc7180-trogdor"
+  copy_tree_if_exists "qcom/sc7180"
+  copy_tree_if_exists "qcom/a618_zap.mbn"
+  copy_tree_if_exists "qcom/a618_zap.mdt"
+  copy_tree_if_exists "qcom/a630_sqe.fw"
+  copy_tree_if_exists "qcom/a630_gmu.bin"
+  copy_tree_if_exists "qcom/venus-5.4"
+  copy_tree_if_exists "ath10k/WCN3990"
+  copy_tree_if_exists "qca"
+  copy_tree_if_exists "cros-pd"
+  copy_tree_if_exists "rmtfs"
+fi
+
+# Ensure rmtfs backing directory and 2 MiB modem_fs stubs exist so rmtfs +
+# ath10k_snoc Wi-Fi can initialize even on Wi-Fi-only CP513-1H SKUs without
+# dedicated modem EFS partitions.
+mkdir -p "$DEST_DIR/rmtfs"
+for stub in modem_fs1 modem_fs2 modem_fsc modem_fsg; do
+  if [[ ! -f "$DEST_DIR/rmtfs/$stub" ]]; then
+    truncate -s 2M "$DEST_DIR/rmtfs/$stub"
+  fi
+done
+
+# Record SHA-256 manifest for extracted firmware.
+(
+  cd "$DEST_DIR"
+  find . -type f ! -name 'SHA256SUMS.lazor' | LC_ALL=C sort | xargs -r sha256sum >SHA256SUMS.lazor
+)
+
+if [[ -n $BACKUP_DIR ]]; then
+  mkdir -p "$BACKUP_DIR"
+  tar -czf "$BACKUP_DIR/lazor-chromeos-firmware.tar.gz" -C "$DEST_DIR" .
+  echo "Saved firmware backup to $BACKUP_DIR/lazor-chromeos-firmware.tar.gz" >&2
+fi
+
+echo "Extracted $extracted firmware tree(s) into $DEST_DIR (rmtfs stubs ensured)." >&2

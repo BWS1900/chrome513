@@ -1,0 +1,38 @@
+# Hardware enablement and firmware extractor for Acer Chromebook Spin 513 (LAZOR).
+# This package ships udev rules, rmtfs systemd configuration, Freedreno/Turnip
+# environment tweaks, Hyprland LAZOR defaults, and the ChromeOS firmware extractor.
+
+pkgname=omarchy-lazor-support
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Hardware enablement, rmtfs config, backlight rules, and Hyprland defaults for Chromebook 513 (LAZOR)'
+arch=('aarch64')
+url='https://github.com/omacom/omarchy'
+license=('MIT')
+depends=(
+  'alsa-ucm-conf'
+  'brightnessctl'
+  'linux-firmware-atheros'
+  'linux-firmware-qcom'
+  'mesa'
+  'qrtr-git'
+  'rmtfs-git'
+  'vulkan-freedreno'
+)
+options=('!debug' '!strip')
+source=(
+  'omarchy-lazor-firmware-extract'
+  'rmtfs-lazor.conf'
+  '90-lazor-backlight.rules'
+  '90-lazor-freedreno.conf'
+  'lazor-hyprland.conf'
+)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+package() {
+  install -Dm755 omarchy-lazor-firmware-extract "$pkgdir/usr/bin/omarchy-lazor-firmware-extract"
+  install -Dm644 rmtfs-lazor.conf "$pkgdir/usr/lib/systemd/system/rmtfs.service.d/10-lazor.conf"
+  install -Dm644 90-lazor-backlight.rules "$pkgdir/usr/lib/udev/rules.d/90-lazor-backlight.rules"
+  install -Dm644 90-lazor-freedreno.conf "$pkgdir/usr/lib/environment.d/90-lazor-freedreno.conf"
+  install -Dm644 lazor-hyprland.conf "$pkgdir/usr/share/omarchy/default/hypr/lazor.conf"
+}
